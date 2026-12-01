@@ -1,0 +1,115 @@
+services:
+  # ==============================================================================
+  # 1. PostgreSQL (Source DB / OLTP)
+  # 역할: 주문 등 트랜잭션 데이터가 실시간으로 발생하는 원본 데이터베이스
+  # ==============================================================================
+  postgres:
+    image: postgres:15
+    container_name: cdc-postgres
+    ports:
+      - "5432:5432" # 로컬(호스트)에서 DBeaver, psql 등으로 접속할 때 사용하는 포트
+    environment:
+      POSTGRES_USER: admin       # DB 관리자 계정
+      POSTGRES_PASSWORD: password # DB 비밀번호
+      POSTGRES_DB: shop          # 컨테이너 최초 실행 시 자동 생성될 데이터베이스 이름
+    command:
+      - "postgres"
+      - "-c"
+      # [핵심] WAL(Write-Ahead Log) 레벨을 logical로 설정.
+      # 기본값(replica)은 물리적 블록 변경만 기록하므로, Debezium이 테이블의 행(Row) 단위 변경(INSERT/UPDATE/DELETE)을 읽으려면 반드시 logical이어야 함.
+      - "wal_level=logical"
+
+  # ==============================================================================
+  # 2. Apache Kafka (Message Broker - KRaft 모드)
+  # 역할: Debezium이 캡처한 변경 이벤트를 받아 저장하고 ClickHouse로 전달하는 파이프라인 허브
+  # ==============================================================================
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    container_name: cdc-kafka
+    ports:
+      - "9092:9092" # 로컬 호스트(외부)에서 Kafka 브로커로 직접 접근할 때 사용하는 포트
+    environment:
+      # --- KRaft (Zookeeper 없이 Kafka 단독으로 클러스터 메타데이터를 관리하는 모드) 설정 ---
+      KAFKA_NODE_ID: 1 # 현재 Kafka 노드의 고유 식별 번호
+      KAFKA_PROCESS_ROLES: 'broker,controller' # 단일 노드이므로 메시지 중계(broker)와 클러스터 관리(controller) 역할을 동시에 수행
+      KAFKA_CONTROLLER_QUORUM_VOTERS: '1@kafka:29093' # 컨트롤러 투표에 참여할 노드 목록 (노드ID@호스트명:컨트롤러포트)
+      CLUSTER_ID: 'MkU3OEVBNTcwNTJENDM2Qk' # KRaft 클러스터를 식별하기 위한 고정 Base64 UUID (재시작 시 데이터 일관성 유지)
+
+      # --- 네트워크 리스너(접속 경로) 분리 설정 ---
+      # Docker 내부 통신(kafka:29092)과 로컬 PC 접속(localhost:9092) 경로를 분리해야 컨테이너 간 통신이 꼬이지 않음
+      KAFKA_LISTENERS: 'PLAINTEXT://kafka:29092,CONTROLLER://kafka:29093,PLAINTEXT_HOST://0.0.0.0:9092' # 실제 바인딩(수신 대기)할 주소
+      KAFKA_ADVERTISED_LISTENERS: 'PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092' # 클라이언트(Debezium, 로컬PC 등)에게 "이 주소로 접속해"라고 알려주는 주소
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT' # 각 리스너 이름에 매핑할 보안 프로토콜(여기서는 암호화 없는 평문)
+      KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER' # 컨트롤러 간 통신에 사용할 리스너 지정
+      KAFKA_INTER_BROKER_LISTENER_NAME: 'PLAINTEXT' # 브로커 간 내부 통신에 사용할 리스너 지정
+
+      # --- 단일 브로커 환경을 위한 복제(Replication) 설정 ---
+      # 브로커가 1대뿐이므로 내부 시스템 토픽의 복제본 수를 1로 낮춰야 에러 없이 정상 기동됨 (기본값은 3)
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+
+  # ==============================================================================
+  # 3. Kafka UI (모니터링 웹 대시보드)
+  # 역할: CLI 명령어 없이 웹 브라우저(localhost:8080)에서 토픽과 실시간 메시지를 시각적으로 확인
+  # ==============================================================================
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: cdc-kafka-ui
+    ports:
+      - "8080:8080" # 브라우저 접속 포트
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local-cluster # UI 화면에 표시될 클러스터 이름
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092 # Docker 내부망 리스너(29092)를 통해 Kafka에 접속
+    depends_on:
+      - kafka # Kafka 컨테이너가 먼저 시작된 후 실행되도록 순서 제어
+
+  # ==============================================================================
+  # 4. Debezium Connect (CDC 엔진)
+  # 역할: PostgreSQL의 WAL을 실시간으로 읽어 변경 사항을 JSON 형태로 Kafka 토픽에 발행(Produce)
+  # ==============================================================================
+  debezium:
+    image: quay.io/debezium/connect:2.6
+    container_name: cdc-debezium
+    ports:
+      - "8083:8083" # 커넥터 등록/조회/삭제를 위한 REST API 포트
+    environment:
+      BOOTSTRAP_SERVERS: kafka:29092 # 데이터를 보낼 Kafka 내부 주소
+      GROUP_ID: 1 # Kafka Connect 워커 클러스터를 식별하는 그룹 ID
+      
+      # --- Kafka Connect가 자체 상태와 설정을 저장하기 위해 Kafka 내부에 생성하는 관리용 토픽들 ---
+      CONFIG_STORAGE_TOPIC: my_connect_configs   # 커넥터 설정 정보 저장
+      OFFSET_STORAGE_TOPIC: my_connect_offsets   # PostgreSQL WAL을 어디까지 읽었는지 위치(Offset) 저장 (장애 복구 핵심)
+      STATUS_STORAGE_TOPIC: my_connect_statuses  # 커넥터의 실행/에러 상태 저장
+
+      # --- 메시지 직렬화(포맷) 설정 ---
+      KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter   # 메시지 Key를 JSON으로 변환
+      VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter # 메시지 Value(실제 데이터)를 JSON으로 변환
+      # [핵심] 기본값(true)은 매 메시지마다 거대한 JSON Schema 정의를 함께 보냄.
+      # false로 끄면 순수 데이터(payload)만 깔끔하게 전송되어 ClickHouse가 파싱하기 훨씬 수월하고 네트워크 비용도 줄어듦.
+      KEY_CONVERTER_SCHEMAS_ENABLE: "false"
+      VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+    depends_on:
+      - kafka
+      - postgres
+
+  # ==============================================================================
+  # 5. ClickHouse (Target DW / OLAP)
+  # 역할: Kafka 토픽의 메시지를 실시간으로 소비(Consume)하여 고속 분석 쿼리를 처리하는 컬럼 지향 DB
+  # ==============================================================================
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.3
+    container_name: cdc-clickhouse
+    ports:
+      - "8123:8123" # HTTP 인터페이스 포트 (웹 UI, DBeaver, REST API 연동 시 사용)
+      - "9000:9000" # Native TCP 포트 (clickhouse-client CLI 및 고성능 내부 통신 시 사용)
+    environment:
+      CLICKHOUSE_DB: default      # 기본 데이터베이스 이름
+      CLICKHOUSE_USER: admin      # 관리자 계정
+      CLICKHOUSE_PASSWORD: password # 비밀번호
+    ulimits:
+      # ClickHouse는 대용량 컬럼 파일과 네트워크 소켓을 동시에 매우 많이 열기 때문에,
+      # OS의 최대 파일 열기 제한(Open Files Limit)을 넉넉하게(262,144개) 상향 조정해야 안정적으로 작동함.
+      nofile:
+        soft: 262144
+        hard: 262144

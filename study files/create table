@@ -1,0 +1,18 @@
+-- 1. 주문 정보를 담는 운영 테이블 생성
+CREATE TABLE orders (
+    order_id SERIAL PRIMARY KEY,                 -- 1부터 자동 증가하는 고유 주문 번호 (기본키)
+    user_id INT NOT NULL,                        -- 주문한 사용자 ID
+    product_name VARCHAR(100) NOT NULL,          -- 상품명 (최대 100자)
+    amount INT NOT NULL,                         -- 결제 금액
+    status VARCHAR(20) NOT NULL,                 -- 주문 상태 ('PAID', 'SHIPPED' 등)
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP -- 레코드 생성/수정 시각 (기본값: 현재 시간)
+);
+
+-- 2. CDC 핵심 설정: UPDATE/DELETE 발생 시 변경 전(before) 전체 컬럼 값을 WAL에 기록하도록 강제
+-- (기본값인 DEFAULT 상태에서는 PK만 기록되어 before 데이터가 null로 나옴)
+ALTER TABLE orders REPLICA IDENTITY FULL;
+
+-- 3. 파이프라인 정상 동작 확인을 위한 초기 테스트 데이터 2건 삽입
+INSERT INTO orders (user_id, product_name, amount, status) VALUES
+(101, 'Mechanical Keyboard', 150000, 'PAID'),
+(102, 'Wireless Mouse', 80000, 'PAID');
